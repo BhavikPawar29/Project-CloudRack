@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
+mod handlers;
 mod storage;
 
 /*
@@ -19,9 +20,10 @@ mod storage;
     but the SQLx pool and S3 client are already designed to be cheaply cloned.
 */
 #[derive(Clone)]
-struct AppState {
-    pool: PgPool,
-    s3: aws_sdk_s3::Client,
+pub(crate) struct AppState {
+    pub(crate) pool: PgPool,
+    pub(crate) s3: aws_sdk_s3::Client,
+    pub(crate) bucket: String,
 }
 
 async fn health_check() -> Json<serde_json::Value> {
@@ -82,9 +84,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     info!("SeaweedFS bucket verified: {bucket}");
 
     let app = Router::new()
+        .route("/files", axum::routing::post(handlers::upload_file))
         .route("/health", get(health_check))
         .route("/ready", get(readiness_check))
-        .with_state(AppState { pool, s3 });
+        .with_state(AppState { pool, s3, bucket });
 
     let listener = TcpListener::bind("0.0.0.0:8080")
         .await

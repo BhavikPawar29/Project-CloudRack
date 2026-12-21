@@ -1,0 +1,184 @@
+use axum::{
+    Json,
+    extract::{Multipart, State},
+    http::{HeaderMap, StatusCode},
+};
+
+use aws_sdk_s3::primitives::ByteStream;
+
+use serde_json::{Value, json};
+
+use uuid::Uuid;
+
+use crate::AppState;
+
+type ApiResult = Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)>;
+
+fn api_error(status: StatusCode, message: &str) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({"error": message})))
+}
+
+pub async fn upload_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> ApiResult {
+    // This is an devlopment identity.
+    // Auth comes later.
+
+    let owner_id = headers
+        .get("x-user-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "A valid x-user-id header is required",
+            )
+        })?;
+
+    let mut file_name = None;
+    let mut content_type = "application/octet-stream".to_string();
+
+    let mut file_bytes = None;
+    let mut folder_id: Option<Uuid> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid multipart request"))?
+    {
+        let field_name = field.name().map(str::to_owned);
+
+        match field_name.as_deref() {
+            Some("file") => {
+                let name = field
+                    .file_name()
+                    .map(str::to_owned)
+                    .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "File name is missing"))?;
+
+                let name = name
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+
+                if name.is_empty() {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "File name cannot be empty",
+                    ));
+                }
+
+                content_type = field
+                    .content_type()
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Could not read file"))?;
+
+                file_name = Some(name);
+                file_bytes = Some(bytes);
+            }
+
+            Some("folder_id") => {
+                let value = field
+                    .text()
+                    .await
+                    .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid folder_id"))?;
+
+                folder_id = Some(
+                    Uuid::parse_str(value.trim())
+                        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid folder UUID"))?,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let name = file_name.ok_or_else(|| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "Multipart field 'file' is required",
+        )
+    })?;
+
+    let bytes =
+        file_bytes.ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "File content is missing"))?;
+
+    let size_bytes = i64::try_from(bytes.len())
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "File is too large"))?;
+
+    let file_id = Uuid::new_v4();
+    let object_key = format!("{owner_id}/{file_id}");
+
+    //Now we store the actual file in SeaweedFS.
+
+    state
+        .s3
+        .put_object()
+        .bucket(&state.bucket)
+        .key(&object_key)
+        .body(ByteStream::from(bytes.to_vec()))
+        .content_type(&content_type)
+        .send()
+        .await
+        .map_err(|error| {
+            tracing::error!("S3 upload failed: {error}");
+            api_error(StatusCode::BAD_GATEWAY, "Object storage upload failed")
+        })?;
+
+    let result = sqlx::query(
+        r#"
+        INSERT INTO files
+            (id, owner_id, folder_id, name, object_key, size_bytes, content_type)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        "#,
+    )
+    .bind(file_id)
+    .bind(owner_id)
+    .bind(folder_id)
+    .bind(&name)
+    .bind(&object_key)
+    .bind(size_bytes)
+    .bind(&content_type)
+    .execute(&state.pool)
+    .await;
+
+    if let Err(error) = result {
+        tracing::error!("File metadata insert failed: {error}");
+
+        // Here we compensate for the failed database insert.
+
+        if let Err(cleanup_error) = state
+            .s3
+            .delete_object()
+            .bucket(&state.bucket)
+            .key(&object_key)
+            .send()
+            .await
+        {
+            tracing::error!("Failed to clean up uploaded object: {cleanup_error}");
+        }
+
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save file metadata",
+        ));
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": file_id,
+            "name": name,
+            "size_bytes": size_bytes,
+            "content_type": content_type,
+            "folder_id": folder_id
+        })),
+    ))
+}
