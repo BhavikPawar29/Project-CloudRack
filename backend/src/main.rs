@@ -2,12 +2,9 @@ use std::{env, error::Error};
 
 use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 
-use sqlx::{
-    PgPool, 
-    postgres::PgPoolOptions
-};
+use sqlx::{PgPool, postgres::PgPoolOptions};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -37,7 +34,7 @@ async fn readiness_check(
             Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({
-                    "status": "ready",
+                    "status": "not_ready",
                     "database": "unavailable"
                 })),
             ))
@@ -46,7 +43,7 @@ async fn readiness_check(
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>>{
+async fn main() -> Result<(), Box<dyn Error>> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt::init();
 
