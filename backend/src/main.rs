@@ -8,6 +8,22 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
+mod storage;
+
+/*
+    Architectural decision: both PostgreSQL and S3 clients
+    should live in shared application state.
+    Axum can then inject that state into whichever handler needs it.
+
+    I'll use Arc later if I need to share additional mutable application resources,
+    but the SQLx pool and S3 client are already designed to be cheaply cloned.
+*/
+#[derive(Clone)]
+struct AppState {
+    pool: PgPool,
+    s3: aws_sdk_s3::Client,
+}
+
 async fn health_check() -> Json<serde_json::Value> {
     Json(json!({
         "status": "healthy",
@@ -17,10 +33,10 @@ async fn health_check() -> Json<serde_json::Value> {
 }
 
 async fn readiness_check(
-    State(pool): State<PgPool>,
+    State(state): State<AppState>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     match sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&pool)
+        .fetch_one(&state.pool)
         .await
     {
         Ok(_) => Ok(Json(json!({
@@ -43,7 +59,7 @@ async fn readiness_check(
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt::init();
 
@@ -56,10 +72,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     info!("Connected to Postgres");
 
+    let s3 = storage::create_s3_client().await?;
+    info!("Initialized SeaweedFS S3 client");
+
+    let bucket = env::var("S3_BUCKET")?;
+
+    storage::verify_bucket(&s3, &bucket).await?;
+
+    info!("SeaweedFS bucket verified: {bucket}");
+
     let app = Router::new()
         .route("/health", get(health_check))
         .route("/ready", get(readiness_check))
-        .with_state(pool);
+        .with_state(AppState { pool, s3 });
 
     let listener = TcpListener::bind("0.0.0.0:8080")
         .await
