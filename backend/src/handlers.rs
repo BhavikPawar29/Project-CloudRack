@@ -334,3 +334,71 @@ pub async fn list_files(
         "count": files.len(),
     })))
 }
+
+// DESIGN DETAIL:
+// Postgres and SeaweedFS dont share a transaction.
+// Right now we this MVP, deletes the object then its metadata.
+// If either one fails, the other points to missing data/object.
+// We'll improve cross-system failure recovery later.
+// For now lets just play it make it run.
+pub async fn delete_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(file_id): Path<Uuid>,
+) -> Result<StatusCode, (StatusCode, Json<Value>)> {
+    // Devlopment identity.
+    // Auth comes later.
+    let owner_id = headers
+        .get("x-user-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "A valid x-user-id header is required",
+            )
+        })?;
+
+    let object_key = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT object_key
+        FROM files
+        WHERE id = $1 AND owner_id = $2
+        "#,
+    )
+    .bind(file_id)
+    .bind(owner_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| {
+        tracing::error!("File lookup failed: {error}");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+    })?
+    .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "File not found"))?;
+
+    // Here we delete the actual object from SeaweedFS.
+    state
+        .s3
+        .delete_object()
+        .bucket(&state.bucket)
+        .key(&object_key)
+        .send()
+        .await
+        .map_err(|error| {
+            tracing::error!("S3 delete failed: {error}");
+            api_error(StatusCode::BAD_GATEWAY, "Object storage deletion failed")
+        })?;
+
+    // Now delete meta data from PostgresSQL.
+    sqlx::query("DELETE FROM files WHERE id = $1 AND owner_id = $2")
+        .bind(file_id)
+        .bind(owner_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|error| {
+            tracing::error!("File lookup failed: {error}");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+        })?;
+
+    Ok(StatusCode::NO_CONTENT)
+}

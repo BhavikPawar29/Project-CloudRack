@@ -84,10 +84,20 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     info!("SeaweedFS bucket verified: {bucket}");
 
     let app = Router::new()
-        .route("/files", get(handlers::list_files).post(handlers::upload_file))
+        .route(
+            "/files",
+            get(handlers::list_files).post(handlers::upload_file),
+        )
         .route("/health", get(health_check))
         .route("/ready", get(readiness_check))
-        .route("/files/{file_id}/download", get(handlers::download_file))
+        .route(
+            "/files/{file_id}",
+            axum::routing::delete(handlers::delete_file),
+        )
+        .route(
+            "/files/{file_id}/download", 
+            get(handlers::download_file),
+        )
         .with_state(AppState { pool, s3, bucket });
 
     let listener = TcpListener::bind("0.0.0.0:8080")
