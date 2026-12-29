@@ -87,6 +87,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .route("/files", axum::routing::post(handlers::upload_file))
         .route("/health", get(health_check))
         .route("/ready", get(readiness_check))
+        .route("/files/{file_id}/download", get(handlers::download_file))
         .with_state(AppState { pool, s3, bucket });
 
     let listener = TcpListener::bind("0.0.0.0:8080")

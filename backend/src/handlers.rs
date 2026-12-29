@@ -1,13 +1,15 @@
 use axum::{
     Json,
+    body::Body,
+    extract::Path,
     extract::{Multipart, State},
+    http::header::{CONTENT_DISPOSITION, CONTENT_TYPE},
     http::{HeaderMap, StatusCode},
+    response::Response,
 };
 
 use aws_sdk_s3::primitives::ByteStream;
-
 use serde_json::{Value, json};
-
 use uuid::Uuid;
 
 use crate::AppState;
@@ -25,7 +27,6 @@ pub async fn upload_file(
 ) -> ApiResult {
     // This is an devlopment identity.
     // Auth comes later.
-
     let owner_id = headers
         .get("x-user-id")
         .and_then(|value| value.to_str().ok())
@@ -181,4 +182,90 @@ pub async fn upload_file(
             "folder_id": folder_id
         })),
     ))
+}
+
+pub async fn download_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(file_id): Path<Uuid>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    // Again temporary development identity.
+    // Auth comes later.
+
+    let owner_id = headers
+        .get("x-user-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "A valid x-user-id header is required",
+            )
+        })?;
+
+    let file = sqlx::query_as::<_, (String, String, String)>(
+        r#"
+        SELECT object_key, name, content_type
+        FROM files
+        WHERE id = $1 AND owner_id = $2
+        "#,
+    )
+    .bind(file_id)
+    .bind(owner_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| {
+        tracing::error!("File metadata lookup failed: {error}");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+    })?
+    .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "File not found."))?;
+
+    let (object_key, name, content_type) = file;
+
+    // Here we retrieve the actual file bytes from SeaweedFS.
+    let object = state
+        .s3
+        .get_object()
+        .bucket(&state.bucket)
+        .key(&object_key)
+        .send()
+        .await
+        .map_err(|error| {
+            tracing::error!("S3 download failed: {error}");
+            api_error(StatusCode::BAD_GATEWAY, "Object storage download failed")
+        });
+
+    let bytes = object
+        .unwrap()
+        .body
+        .collect()
+        .await
+        .map_err(|error| {
+            tracing::error!("Could not read stored object: {error}");
+            api_error(StatusCode::BAD_GATEWAY, "Could not read stored file")
+        })?
+        .into_bytes();
+
+    let safe_name = name.replace(['"', '\\', '\r', '\n'], "_");
+
+    // Lets build the reponse now..
+    let mut response = Response::new(Body::from(bytes));
+
+    *response.status_mut() = StatusCode::OK;
+
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        content_type
+            .parse()
+            .unwrap_or_else(|_| "application/octet-stream".parse().unwrap()),
+    );
+
+    response.headers_mut().insert(
+        CONTENT_DISPOSITION,
+        format!("attachment; filename=\"{safe_name}\"")
+            .parse()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid filename"))?,
+    );
+
+    Ok(response)
 }
