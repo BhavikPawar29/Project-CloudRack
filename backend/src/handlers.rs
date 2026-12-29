@@ -118,7 +118,6 @@ pub async fn upload_file(
     let object_key = format!("{owner_id}/{file_id}");
 
     //Now we store the actual file in SeaweedFS.
-
     state
         .s3
         .put_object()
@@ -401,4 +400,100 @@ pub async fn delete_file(
         })?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn create_folder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    // Devlopment identity.
+    // Auth comes later.
+    let owner_id = headers
+        .get("x-user-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "A valid x-user-id header is required",
+            )
+        })?;
+
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            api_error(StatusCode::BAD_REQUEST, "A valied folder name is required.")
+        })?;
+
+    let parent_id = match payload.get("parent_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let id = value
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or_else(|| {
+                    api_error(StatusCode::BAD_REQUEST, "Invalied parent folder UUID.")
+                })?;
+
+            let parent_exists = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE id = $1 AND owner_id = $2)",
+            )
+            .bind(id)
+            .bind(owner_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|error| {
+                tracing::error!("Parent folder looup failed: {error}");
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database Error")
+            })?;
+
+            if !parent_exists {
+                return Err(api_error(StatusCode::NOT_FOUND, "Parent folder not found"));
+            }
+
+            Some(id)
+        }
+    };
+
+    let folder = sqlx::query_as::<_, (Uuid, String, Option<Uuid>, chrono::DateTime<chrono::Utc>)>(
+        r#"
+        INSERT INTO folders (owner_id, parent_id, name)
+        VALUES ($1, $2, $3)
+        RETURNING id, name, parent_id, created_at
+        "#,
+    )
+    .bind(owner_id)
+    .bind(parent_id)
+    .bind(name)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|error| {
+        tracing::error!("Folder creation failed: {error}");
+
+        if let sqlx::Error::Database(db_error) = &error {
+            if db_error.constraint() == Some("folders_sibling_name_unique") {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "A folder with this name already exists here",
+                );
+            }
+        }
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not create folder")
+    })?;
+
+    let (id, name, parent_id, created_at) = folder;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id,
+            "name": name,
+            "parent_id": parent_id,
+            "created_at": created_at
+        })),
+    ))
 }

@@ -85,6 +85,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let app = Router::new()
         .route(
+            "/folders",
+            axum::routing::post(handlers::create_folder),
+        )
+        .route(
             "/files",
             get(handlers::list_files).post(handlers::upload_file),
         )
@@ -94,10 +98,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             "/files/{file_id}",
             axum::routing::delete(handlers::delete_file),
         )
-        .route(
-            "/files/{file_id}/download", 
-            get(handlers::download_file),
-        )
+        .route("/files/{file_id}/download", get(handlers::download_file))
         .with_state(AppState { pool, s3, bucket });
 
     let listener = TcpListener::bind("0.0.0.0:8080")
