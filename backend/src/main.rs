@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     info!("SeaweedFS bucket verified: {bucket}");
 
     let app = Router::new()
-        .route("/files", axum::routing::post(handlers::upload_file))
+        .route("/files", get(handlers::list_files).post(handlers::upload_file))
         .route("/health", get(health_check))
         .route("/ready", get(readiness_check))
         .route("/files/{file_id}/download", get(handlers::download_file))

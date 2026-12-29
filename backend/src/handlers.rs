@@ -269,3 +269,68 @@ pub async fn download_file(
 
     Ok(response)
 }
+
+pub async fn list_files(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // Devlopment identity.
+    // Auth comes later.
+    let owner_id = headers
+        .get("x-user-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "A valid x-user-id header is required",
+            )
+        })?;
+
+    let files = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            String,
+            i64,
+            String,
+            Option<Uuid>,
+            chrono::DateTime<chrono::Utc>,
+        ),
+    >(
+        r#"
+        SELECT id, name, size_bytes, content_type, folder_id, created_at
+        FROM files
+        WHERE owner_id = $1
+        ORDER BY created_at DESC
+        "#,
+    )
+    .bind(owner_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| {
+        tracing::error!("File listing failed: {error}");
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not list files.")
+    })?;
+
+    let files: Vec<Value> = files
+        .into_iter()
+        .map(
+            |(id, name, size_bytes, content_type, folder_id, created_at)| {
+                json! ({
+                        "id": id,
+                        "name": name,
+                        "size_bytes": size_bytes,
+                        "content_type": content_type,
+                        "folder_id": folder_id,
+                        "created_at": created_at,
+                })
+            },
+        )
+        .collect();
+
+    Ok(Json(json!({
+        "files": files,
+        "count": files.len(),
+    })))
+}
