@@ -89,6 +89,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             get(handlers::list_folders).post(handlers::create_folder),
         )
         .route(
+            "/folders/{folder_id}",
+            axum::routing::patch(handlers::rename_folder),
+        )
+        .route(
             "/files",
             get(handlers::list_files).post(handlers::upload_file),
         )

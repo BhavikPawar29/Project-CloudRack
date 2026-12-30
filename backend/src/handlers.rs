@@ -548,3 +548,58 @@ pub async fn list_folders(
     "count": folders.len()
     })))
 }
+
+pub async fn rename_folder(
+    State(state): State<AppState>,
+    Path(folder_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+
+    let owner_id = headers
+        .get("x-user-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "A valid x-user-id header is required",
+            )
+        })?;
+
+    let name = payload.get("name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty()).ok_or_else(||{api_error(StatusCode::BAD_REQUEST, "A valid folder name is required.")})?;
+
+    let folder = sqlx::query_as::<_, (Uuid, String, Option<Uuid>, chrono::DateTime::<chrono::Utc>)>(
+        r#"
+        UPDATE folders
+        SET name = $1, updated_at = NOW()
+        WHERE id = $2 AND owner_id = $3
+        RETURNING id, name, parent_id, created_at
+        "#,
+        ).bind(name).bind(folder_id).bind(owner_id).fetch_optional(&state.pool).await.map_err(|error|{
+
+    tracing::error!("Folder rename failed: {error}");
+
+        if let sqlx::Error::Database(db_error) = &error {
+            if db_error.constraint() == Some("folders_sibling_name_unique") {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "A folder with this name already exists here",
+                );
+            }
+        }
+
+        api_error(StatusCode::INTERNAL_SERVER_ERROR, "Could not rename folder")
+    })?
+    .ok_or_else(||{api_error(StatusCode::NOT_FOUND, "Folder not found")})?;
+
+    let (id, name, parent_id, created_at) = folder;
+
+    Ok(Json(json!({
+        "id": id,
+        "name": name,
+        "parent_id": parent_id,
+        "created_at": created_at
+    })))
+}
+
