@@ -425,9 +425,7 @@ pub async fn create_folder(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .ok_or_else(|| {
-            api_error(StatusCode::BAD_REQUEST, "A valied folder name is required.")
-        })?;
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "A valied folder name is required."))?;
 
     let parent_id = match payload.get("parent_id") {
         None | Some(Value::Null) => None,
@@ -496,4 +494,57 @@ pub async fn create_folder(
             "created_at": created_at
         })),
     ))
+}
+
+pub async fn list_folders(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let owner_id = headers
+        .get("x-user-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "A valid x-user-id header is required",
+            )
+        })?;
+
+    let folders = sqlx::query_as::<_, (Uuid, String, Option<Uuid>, chrono::DateTime<chrono::Utc>)>(
+        r#"
+        SELECT id, name, parent_id, created_at
+        FROM folders
+        WHERE owner_id = $1
+        ORDER BY created_at ASC
+        "#,
+    )
+    .bind(owner_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| {
+        tracing::error!("Folder listing failed: {error}");
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not retrive folder.",
+        )
+    })?;
+
+    let folders: Vec<Value> = folders
+        .into_iter()
+        .map(|(id, name, parent_id, created_at)| {
+            json!({
+                "id": id,
+                "name": name,
+                "parent_id": parent_id,
+                "created_at": created_at
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+
+    "folders": folders,
+    "count": folders.len()
+    })))
 }

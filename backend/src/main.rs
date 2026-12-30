@@ -86,7 +86,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let app = Router::new()
         .route(
             "/folders",
-            axum::routing::post(handlers::create_folder),
+            get(handlers::list_folders).post(handlers::create_folder),
         )
         .route(
             "/files",
